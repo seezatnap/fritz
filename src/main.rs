@@ -410,16 +410,69 @@ fn cmd_list() -> Result<()> {
         return Ok(());
     }
 
-    println!("Running fritzes:");
-    for run in running {
+    let headers = ["id", "pid", "role", "heartbeat", "started", "script"];
+    let rows: Vec<[String; 6]> = running
+        .into_iter()
+        .map(|run| {
+            [
+                run.id,
+                run.pid.to_string(),
+                run.role,
+                format!("{}s", run.heartbeat_seconds),
+                run.started_at,
+                run.julietscript_file.display().to_string(),
+            ]
+        })
+        .collect();
+
+    let mut widths = headers.map(str::len);
+    for row in &rows {
+        for (idx, value) in row.iter().enumerate() {
+            widths[idx] = widths[idx].max(value.chars().count());
+        }
+    }
+
+    let separator = format!(
+        "|{}|",
+        widths
+            .iter()
+            .map(|width| format!(" {} ", "-".repeat(*width)))
+            .collect::<Vec<_>>()
+            .join("|")
+    );
+
+    println!(
+        "| {:<id_width$} | {:<pid_width$} | {:<role_width$} | {:<heartbeat_width$} | {:<started_width$} | {:<script_width$} |",
+        headers[0],
+        headers[1],
+        headers[2],
+        headers[3],
+        headers[4],
+        headers[5],
+        id_width = widths[0],
+        pid_width = widths[1],
+        role_width = widths[2],
+        heartbeat_width = widths[3],
+        started_width = widths[4],
+        script_width = widths[5],
+    );
+    println!("{separator}");
+
+    for row in rows {
         println!(
-            "- id={} pid={} role={} heartbeat={}s started={} script={}",
-            run.id,
-            run.pid,
-            run.role,
-            run.heartbeat_seconds,
-            run.started_at,
-            run.julietscript_file.display()
+            "| {:<id_width$} | {:<pid_width$} | {:<role_width$} | {:<heartbeat_width$} | {:<started_width$} | {:<script_width$} |",
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+            row[5],
+            id_width = widths[0],
+            pid_width = widths[1],
+            role_width = widths[2],
+            heartbeat_width = widths[3],
+            started_width = widths[4],
+            script_width = widths[5],
         );
     }
 
