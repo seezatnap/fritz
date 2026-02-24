@@ -53,6 +53,10 @@ struct InitArgs {
     #[arg(long)]
     prompt: String,
 
+    /// Required operator email stored in JulietScript globals.
+    #[arg(long = "operator-email", required = true)]
+    operator_email: String,
+
     /// Optional output path for generated JulietScript file.
     #[arg(long)]
     output: Option<PathBuf>,
@@ -254,7 +258,6 @@ fn cmd_init(args: InitArgs) -> Result<()> {
 
     let canonical_files = canonicalize_existing_paths(&workspace, &args.files)?;
     let groups = group_source_files(&canonical_files)?;
-    let script_text = build_julietscript(&args.prompt, &groups);
 
     let output_path = match args.output {
         Some(path) => make_absolute_in_workspace(&workspace, &path),
@@ -266,15 +269,31 @@ fn cmd_init(args: InitArgs) -> Result<()> {
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
 
+    let linter = discover_linter_tool(&workspace)?;
+    verify_linter_help(&linter.help_output)?;
+    let codex = discover_codex_tool(&workspace)?;
+    verify_codex_help(&codex.help_output)?;
+
+    let example_script = load_julietscript_example(&workspace, &linter)?;
+    let generated_script = generate_julietscript_with_exec(
+        &workspace,
+        &codex,
+        &example_script,
+        &args.prompt,
+        &args.operator_email,
+        &canonical_files,
+        &groups,
+        &output_path,
+    )?;
+    let script_text = enforce_operator_email_global(&generated_script, &args.operator_email);
+
     fs::write(&output_path, script_text)
         .with_context(|| format!("failed to write {}", output_path.display()))?;
 
-    let linter = discover_linter_tool(&workspace)?;
-    verify_linter_help(&linter.help_output)?;
     lint_julietscript(&workspace, &linter, &output_path)?;
 
     println!(
-        "Generated and linted JulietScript: {}",
+        "Generated via codex exec and linted JulietScript: {}",
         output_path.display()
     );
     Ok(())
@@ -1453,86 +1472,231 @@ fn group_source_files(paths: &[PathBuf]) -> Result<Vec<ArtifactGroup>> {
     Ok(groups)
 }
 
-fn build_julietscript(prompt: &str, groups: &[ArtifactGroup]) -> String {
-    let mut output = String::new();
+fn load_julietscript_example(workspace: &Path, linter: &ToolCommand) -> Result<String> {
+    let output = linter.run_capture(workspace, &["example".to_string()])?;
+    if output.status_code != 0 {
+        bail!(
+            "julietscript-lint example failed with exit code {}\nstdout:\n{}\nstderr:\n{}",
+            output.status_code,
+            output.stdout,
+            output.stderr
+        );
+    }
+
+    let example = output.stdout.trim().to_string();
+    if example.is_empty() {
+        bail!("julietscript-lint example returned empty output");
+    }
+
+    Ok(example)
+}
+
+fn generate_julietscript_with_exec(
+    workspace: &Path,
+    codex: &ToolCommand,
+    linter_example: &str,
+    prompt: &str,
+    operator_email: &str,
+    files: &[PathBuf],
+    groups: &[ArtifactGroup],
+    output_path: &Path,
+) -> Result<String> {
+    let codex_output = fritz_dir(workspace)
+        .join("tmp")
+        .join(format!("init-generated-{}.txt", Uuid::new_v4()));
+    if let Some(parent) = codex_output.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+
+    let generation_prompt = build_init_generation_prompt(
+        linter_example,
+        prompt,
+        operator_email,
+        files,
+        groups,
+        output_path,
+    );
+    let args = vec![
+        "exec".to_string(),
+        "--output-last-message".to_string(),
+        codex_output.display().to_string(),
+        generation_prompt,
+    ];
+
+    let output = codex.run_capture(workspace, &args)?;
+    if output.status_code != 0 {
+        bail!(
+            "codex exec failed while generating julietscript (exit code {})\nstdout:\n{}\nstderr:\n{}",
+            output.status_code,
+            output.stdout,
+            output.stderr
+        );
+    }
+
+    let raw = fs::read_to_string(&codex_output)
+        .with_context(|| format!("failed to read codex output {}", codex_output.display()))?;
+    let mut cleaned = strip_markdown_code_fence(&raw).trim().to_string();
+    if cleaned.is_empty() {
+        bail!("codex exec returned empty julietscript output");
+    }
+    if !cleaned.ends_with('\n') {
+        cleaned.push('\n');
+    }
+
+    Ok(cleaned)
+}
+
+fn build_init_generation_prompt(
+    linter_example: &str,
+    prompt: &str,
+    operator_email: &str,
+    files: &[PathBuf],
+    groups: &[ArtifactGroup],
+    output_path: &Path,
+) -> String {
     let prompt_line = prompt
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
-        .join(" ")
-        .replace("\"\"\"", "\\\"\\\"\\\"");
+        .join(" ");
 
-    output.push_str("juliet {\n  engine = codex;\n}\n\n");
-    output.push_str("policy Preflight = \"\"\"\n");
-    output.push_str("Before sprinting:\n");
-    output.push_str("- verify source/target branch intent and current git branch alignment\n");
-    output.push_str("- verify required project artifacts and run inputs are present\n");
-    output.push_str("- verify run parameters are explicit and valid\n");
-    output.push_str(&format!("- operator intent: {}\n", prompt_line));
-    output.push_str("Return pass/fail checks and required operator actions.\n");
-    output.push_str("\"\"\";\n\n");
-
-    output.push_str("policy FailureTriage = \"\"\"\n");
-    output.push_str("If a run fails:\n");
-    output.push_str("- capture failing command, short error, and probable root cause\n");
-    output.push_str("- attempt one safe recovery\n");
-    output.push_str("- if recovery fails, request human review with branch + log context\n");
-    output.push_str("\"\"\";\n\n");
-
-    output.push_str("rubric DeliveryRubric {\n");
-    output.push_str(
-        "  criterion \"Correctness\" points 5 means \"Implements requested behavior with no obvious regressions.\";\n",
-    );
-    output.push_str(
-        "  criterion \"Safety\" points 3 means \"Handles branch/process failures safely and reports uncertainty.\";\n",
-    );
-    output.push_str(
-        "  criterion \"Traceability\" points 2 means \"Decisions and outputs are inspectable with clear context.\";\n",
-    );
-    output.push_str("  tiebreakers [\"Correctness\", \"Safety\"];\n");
-    output.push_str("}\n\n");
-
-    output.push_str("cadence DeliveryCadence {\n");
-    output.push_str("  engine = codex;\n");
-    output.push_str("  variants = 2;\n");
-    output.push_str("  sprints = 1;\n");
-    output.push_str("  compare using DeliveryRubric;\n");
-    output.push_str("  keep best 1;\n");
-    output.push_str("}\n\n");
+    let source_file_lines = files
+        .iter()
+        .map(|path| format!("- {}", path.display()))
+        .collect::<Vec<_>>()
+        .join("\n");
 
     let artifact_names = artifact_names_for_groups(groups);
-    for (idx, group) in groups.iter().enumerate() {
-        let artifact_name = &artifact_names[idx];
-        output.push_str(&format!(
-            "create {} from julietArtifactSourceFiles [\n",
-            artifact_name
-        ));
-
-        for (file_index, file_path) in group.files.iter().enumerate() {
-            let escaped = escape_dsl_string(file_path);
-            if file_index + 1 == group.files.len() {
-                output.push_str(&format!("  \"{}\"\n", escaped));
+    let group_lines = groups
+        .iter()
+        .enumerate()
+        .map(|(index, group)| {
+            let deps = if index == 0 {
+                "none".to_string()
             } else {
-                output.push_str(&format!("  \"{}\",\n", escaped));
-            }
-        }
+                artifact_names[index - 1].clone()
+            };
+            let files = group
+                .files
+                .iter()
+                .map(|path| format!("\"{}\"", escape_dsl_string(path)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "- {} (depends on: {}) from [{}]",
+                artifact_names[index], deps, files
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
 
-        output.push_str("]\n");
+    let escaped_email = escape_dsl_text(operator_email);
 
-        if idx > 0 {
-            output.push_str(&format!("using [{}]\n", artifact_names[idx - 1]));
-        }
+    format!(
+        "Generate a JulietScript file for `fritz init`.
+Use the following `julietscript-lint example` output as authoritative syntax and structure guidance.
 
-        output.push_str("with {\n");
-        output.push_str("  preflight = Preflight;\n");
-        output.push_str("  failureTriage = FailureTriage;\n");
-        output.push_str("  cadence = DeliveryCadence;\n");
-        output.push_str("  rubric = DeliveryRubric;\n");
-        output.push_str("};\n\n");
+[julietscript-lint example]
+{linter_example}
+[/julietscript-lint example]
+
+Inputs:
+- Operator intent: {prompt_line}
+- Operator email: {operator_email}
+- Requested output path: {}
+- Source files:
+{source_file_lines}
+- Suggested artifact chain:
+{group_lines}
+
+Hard requirements:
+1) Return raw JulietScript only (no markdown fences, no explanation).
+2) Include exactly one global runtime block:
+juliet {{
+  engine = codex;
+}}
+3) Include exactly this global value line:
+set \"operator_email\" as \"{escaped_email}\";
+4) Include reusable preflight/failure policies, one rubric, and one cadence.
+5) Create one source-seeded artifact per suggested artifact chain entry using `julietArtifactSourceFiles`.
+6) For every artifact after the first, include `using [<previous artifact>]`.
+7) Each create statement should include `with {{ preflight, failureTriage, cadence, rubric }}` attachments.
+8) Reflect the operator intent in preflight policy text.
+9) Produce syntax that passes `julietscript-lint`.
+",
+        output_path.display()
+    )
+}
+
+fn strip_markdown_code_fence(text: &str) -> String {
+    let trimmed = text.trim();
+    if !trimmed.starts_with("```") {
+        return trimmed.to_string();
     }
 
-    output
+    let mut lines = trimmed.lines();
+    let Some(first_line) = lines.next() else {
+        return String::new();
+    };
+
+    if !first_line.trim_start().starts_with("```") {
+        return trimmed.to_string();
+    }
+
+    let mut body = Vec::new();
+    for line in lines {
+        if line.trim_start().starts_with("```") {
+            break;
+        }
+        body.push(line);
+    }
+
+    if body.is_empty() {
+        trimmed.to_string()
+    } else {
+        body.join("\n").trim().to_string()
+    }
+}
+
+fn enforce_operator_email_global(script_text: &str, operator_email: &str) -> String {
+    let escaped_email = escape_dsl_text(operator_email);
+    let set_line = format!("set \"operator_email\" as \"{}\";", escaped_email);
+
+    let set_re =
+        match Regex::new(r#"(?m)^\s*set\s+"operator_email"\s+as\s+"(?:\\.|[^"\\])*"\s*;\s*$"#) {
+            Ok(re) => re,
+            Err(_) => return script_text.to_string(),
+        };
+
+    if set_re.is_match(script_text) {
+        return set_re
+            .replace_all(script_text, set_line.as_str())
+            .to_string();
+    }
+
+    let juliet_block_re = match Regex::new(r#"(?s)juliet\s*\{.*?\}"#) {
+        Ok(re) => re,
+        Err(_) => return format!("{set_line}\n\n{}", script_text.trim_start()),
+    };
+
+    if let Some(block) = juliet_block_re.find(script_text) {
+        let before = &script_text[..block.end()];
+        let after = script_text[block.end()..].trim_start();
+        if after.is_empty() {
+            format!("{before}\n\n{set_line}\n")
+        } else {
+            format!("{before}\n\n{set_line}\n\n{after}")
+        }
+    } else {
+        let body = script_text.trim_start();
+        if body.is_empty() {
+            format!("{set_line}\n")
+        } else {
+            format!("{set_line}\n\n{body}")
+        }
+    }
 }
 
 fn artifact_names_for_groups(groups: &[ArtifactGroup]) -> Vec<String> {
@@ -1755,6 +1919,10 @@ fn escape_dsl_string(path: &Path) -> String {
         .replace('"', "\\\"")
 }
 
+fn escape_dsl_text(value: &str) -> String {
+    value.to_string().replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 fn summarize_for_log(text: &str, max_chars: usize) -> String {
     let collapsed = text.replace('\n', " ").replace('\r', " ");
     let trimmed = collapsed.trim();
@@ -1806,5 +1974,32 @@ mod tests {
         assert_eq!(groups[1].phase_number, Some(2));
         assert_eq!(groups[0].files.len(), 2);
         assert_eq!(groups[1].files.len(), 2);
+    }
+
+    #[test]
+    fn strips_markdown_code_fence_when_present() {
+        let fenced = "```julietscript\njuliet {\n  engine = codex;\n}\n```\n";
+        let stripped = strip_markdown_code_fence(fenced);
+        assert_eq!(stripped, "juliet {\n  engine = codex;\n}");
+    }
+
+    #[test]
+    fn enforces_operator_email_global_by_inserting_after_juliet_block() {
+        let script = "juliet {\n  engine = codex;\n}\n\npolicy Preflight = \"\"\"check\"\"\";\n";
+        let updated = enforce_operator_email_global(script, "operator@example.com");
+        assert!(updated.contains("set \"operator_email\" as \"operator@example.com\";"));
+        assert!(
+            updated.find("set \"operator_email\"").expect("global line")
+                > updated.find("juliet {").expect("juliet block")
+        );
+    }
+
+    #[test]
+    fn enforces_operator_email_global_by_replacing_existing_value() {
+        let script =
+            "juliet {\n  engine = codex;\n}\n\nset \"operator_email\" as \"old@example.com\";\n";
+        let updated = enforce_operator_email_global(script, "new@example.com");
+        assert!(updated.contains("set \"operator_email\" as \"new@example.com\";"));
+        assert!(!updated.contains("old@example.com"));
     }
 }

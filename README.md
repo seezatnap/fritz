@@ -35,7 +35,8 @@ Generate and lint a JulietScript spec:
 cargo run -- init \
   --file path/to/source1.md \
   --file path/to/source2.md \
-  --prompt "operator intent"
+  --prompt "operator intent" \
+  --operator-email "operator@example.com"
 ```
 
 Start a background run:
