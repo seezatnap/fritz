@@ -968,6 +968,8 @@ fn run_juliet_exec_with_role_recovery(
         juliet,
         exec_args,
         redacted_arg_indexes,
+        true,
+        true,
         logger,
     )?;
     if output.status_code == 0 {
@@ -994,7 +996,15 @@ fn run_juliet_exec_with_role_recovery(
         ))?,
     }
 
-    run_and_log_command_with_redactions(workspace, juliet, exec_args, redacted_arg_indexes, logger)
+    run_and_log_command_with_redactions(
+        workspace,
+        juliet,
+        exec_args,
+        redacted_arg_indexes,
+        true,
+        true,
+        logger,
+    )
 }
 
 fn ask_codex_for_decision(
@@ -1024,6 +1034,8 @@ fn ask_codex_for_decision(
         &tools.codex,
         &args,
         &[args.len() - 1],
+        false,
+        false,
         logger,
     )?;
     if output.status_code != 0 {
@@ -1191,7 +1203,7 @@ fn run_and_log_command(
     args: &[String],
     logger: &mut TimestampLogger,
 ) -> Result<CommandResult> {
-    run_and_log_command_with_redactions(workspace, tool, args, &[], logger)
+    run_and_log_command_with_redactions(workspace, tool, args, &[], true, true, logger)
 }
 
 fn run_and_log_command_with_redactions(
@@ -1199,6 +1211,8 @@ fn run_and_log_command_with_redactions(
     tool: &ToolCommand,
     args: &[String],
     redacted_arg_indexes: &[usize],
+    log_stdout: bool,
+    log_stderr: bool,
     logger: &mut TimestampLogger,
 ) -> Result<CommandResult> {
     let mut logged_args: Vec<String> = args.to_vec();
@@ -1215,16 +1229,20 @@ fn run_and_log_command_with_redactions(
     let result = tool.run_capture(workspace, args)?;
     logger.log(format!("Command exit code: {}", result.status_code))?;
 
-    if !result.stdout.is_empty() {
+    if log_stdout && !result.stdout.is_empty() {
         logger.log("stdout begin")?;
         logger.log(&result.stdout)?;
         logger.log("stdout end")?;
+    } else if !log_stdout && !result.stdout.is_empty() {
+        logger.log("stdout omitted (sensitive payload redacted).")?;
     }
 
-    if !result.stderr.is_empty() {
+    if log_stderr && !result.stderr.is_empty() {
         logger.log("stderr begin")?;
         logger.log(&result.stderr)?;
         logger.log("stderr end")?;
+    } else if !log_stderr && !result.stderr.is_empty() {
+        logger.log("stderr omitted (sensitive payload redacted).")?;
     }
 
     Ok(result)
