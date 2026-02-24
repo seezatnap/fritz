@@ -1,0 +1,4 @@
+# Fritz runtime artifacts
+logs/
+tmp/
+runs/
