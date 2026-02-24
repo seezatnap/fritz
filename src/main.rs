@@ -129,7 +129,6 @@ struct RuntimeTools {
     linter: ToolCommand,
     linter_help: String,
     codex: ToolCommand,
-    codex_exec_help: String,
 }
 
 #[derive(Debug)]
@@ -925,14 +924,6 @@ fn introspect_runtime_tools(
     let codex = discover_codex_tool(workspace)?;
     verify_codex_help(&codex.help_output)?;
 
-    let codex_exec_help_output =
-        codex.run_capture(workspace, &["exec".to_string(), "--help".to_string()])?;
-    let codex_exec_help = format!(
-        "{}{}",
-        codex_exec_help_output.stdout, codex_exec_help_output.stderr
-    );
-    verify_codex_exec_help(&codex_exec_help)?;
-
     logger.log("Introspection complete for juliet, julietscript-lint, and codex.")?;
 
     Ok(RuntimeTools {
@@ -941,7 +932,6 @@ fn introspect_runtime_tools(
         linter,
         linter_help,
         codex,
-        codex_exec_help,
     })
 }
 
@@ -1207,13 +1197,6 @@ fn verify_codex_help(help: &str) -> Result<()> {
     Ok(())
 }
 
-fn verify_codex_exec_help(help: &str) -> Result<()> {
-    if !help.contains("Usage: codex exec") {
-        bail!("codex exec --help output missing expected usage");
-    }
-    Ok(())
-}
-
 fn build_codex_prompt(
     tools: &RuntimeTools,
     spec_text: &str,
@@ -1226,7 +1209,6 @@ fn build_codex_prompt(
 \n[juliet --help]\n{}\
 \n[juliet exec --help]\n{}\
 \n[julietscript-lint --help]\n{}\
-\n[codex exec --help]\n{}\
 \nTask:\
 1) Compare Juliet's latest status/needs report against the JulietScript spec.\
 2) Decide whether Fritz should reply to Juliet on this heartbeat.\
@@ -1244,7 +1226,6 @@ MESSAGE:\
         tools.juliet.help_output,
         tools.juliet_exec_help,
         tools.linter_help,
-        tools.codex_exec_help,
         record.role,
         juliet_status,
         spec_text
