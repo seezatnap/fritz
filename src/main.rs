@@ -39,6 +39,10 @@ enum Commands {
     /// Stop a running Fritz by id.
     Kill(KillArgs),
 
+    /// Resume a halted Fritz run with explicit operator direction.
+    #[command(name = "resume-with-direction")]
+    ResumeWithDirection(ResumeWithDirectionArgs),
+
     #[command(hide = true, name = "orchestrate")]
     Orchestrate(OrchestrateArgs),
 }
@@ -85,6 +89,16 @@ struct KillArgs {
 }
 
 #[derive(Args, Debug)]
+struct ResumeWithDirectionArgs {
+    /// Direction text that Fritz should pass back to Juliet before resuming heartbeats.
+    direction: String,
+
+    /// Optional run id when multiple runs are waiting on operator direction.
+    #[arg(long)]
+    run_id: Option<String>,
+}
+
+#[derive(Args, Debug)]
 struct OrchestrateArgs {
     #[arg(long)]
     run_id: String,
@@ -110,6 +124,12 @@ struct RunRecord {
     stopped_at: Option<String>,
     juliet_resume_id: Option<String>,
     last_error: Option<String>,
+    #[serde(default)]
+    halted_at: Option<String>,
+    #[serde(default)]
+    pending_operator_request: Option<String>,
+    #[serde(default)]
+    queued_operator_direction: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +165,7 @@ struct JulietExecResult {
 enum DecisionAction {
     NoAction,
     Respond,
+    Halt,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -158,6 +179,12 @@ struct CodexDecision {
     intent: String,
     action: DecisionAction,
     message: String,
+}
+
+#[derive(Debug, Clone)]
+enum HeartbeatOutcome {
+    Continue,
+    Halt { request: String, intent: String },
 }
 
 #[derive(Debug)]
@@ -248,6 +275,7 @@ fn real_main() -> Result<()> {
         Commands::Run(args) => cmd_run(args),
         Commands::List => cmd_list(),
         Commands::Kill(args) => cmd_kill(args),
+        Commands::ResumeWithDirection(args) => cmd_resume_with_direction(args),
         Commands::Orchestrate(args) => cmd_orchestrate(args),
     }
 }
@@ -313,11 +341,33 @@ fn cmd_run(args: RunArgs) -> Result<()> {
     verify_linter_help(&linter.help_output)?;
     lint_julietscript(&workspace, &linter, &script_path)?;
 
-    let mut existing = load_run_records(&workspace)?;
-    existing.retain(|record| is_process_alive(record.pid));
-    if let Some(active) = existing
+    let existing = load_run_records(&workspace)?;
+    let paused_runs: Vec<_> = existing
+        .iter()
+        .filter(|record| record.status == "paused_waiting_operator")
+        .collect();
+    if paused_runs.is_empty() {
+        clear_needs_from_operator(&workspace)?;
+    }
+
+    if let Some(paused_same_role) = paused_runs
         .into_iter()
         .find(|record| record.role == args.juliet_role)
+    {
+        println!(
+            "Role '{}' is halted and waiting for operator direction (run id: {}).",
+            paused_same_role.role, paused_same_role.id
+        );
+        println!(
+            "Use `fritz resume-with-direction \"<DIRECTION>\" --run-id {}`.",
+            paused_same_role.id
+        );
+        return Ok(());
+    }
+
+    if let Some(active) = existing
+        .into_iter()
+        .find(|record| record.role == args.juliet_role && is_process_alive(record.pid))
     {
         println!(
             "A Fritz run is already active for role '{}' (id: {}, pid: {}).",
@@ -356,22 +406,105 @@ fn cmd_run(args: RunArgs) -> Result<()> {
         stopped_at: None,
         juliet_resume_id: None,
         last_error: None,
+        halted_at: None,
+        pending_operator_request: None,
+        queued_operator_direction: None,
     };
 
     write_run_record(&run_file, &record)?;
+    clear_needs_from_operator(&workspace)?;
 
+    record.pid = spawn_orchestrator_process(&workspace, &run_id)?;
+    record.status = "running".to_string();
+    write_run_record(&run_file, &record)?;
+
+    println!("Started Fritz run {} (pid {}).", run_id, record.pid);
+    println!("Log file: {}", run_log_path(&workspace, &run_id).display());
+    Ok(())
+}
+
+fn cmd_resume_with_direction(args: ResumeWithDirectionArgs) -> Result<()> {
+    let workspace = env::current_dir().context("failed to resolve current directory")?;
+    ensure_fritz_layout(&workspace)?;
+
+    let needs = read_needs_from_operator(&workspace)?;
+    if needs.trim().is_empty() {
+        bail!("No pending operator request in .fritz/needs_from_operator.md");
+    }
+
+    let runs = load_run_records(&workspace)?;
+    let mut paused: Vec<RunRecord> = runs
+        .into_iter()
+        .filter(|record| record.status == "paused_waiting_operator")
+        .collect();
+
+    if paused.is_empty() {
+        bail!("No paused Fritz run is waiting for operator direction");
+    }
+
+    let selected = if let Some(run_id) = args.run_id {
+        paused
+            .into_iter()
+            .find(|record| record.id == run_id)
+            .with_context(|| format!("No paused run found for id {}", run_id))?
+    } else if paused.len() == 1 {
+        paused.remove(0)
+    } else {
+        let ids = paused
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "Multiple runs are paused ({}). Re-run with --run-id <id>.",
+            ids
+        );
+    };
+
+    if is_process_alive(selected.pid) {
+        bail!(
+            "Run {} appears active (pid {}). Stop it before resuming.",
+            selected.id,
+            selected.pid
+        );
+    }
+
+    let run_file = run_record_path(&workspace, &selected.id);
+    let mut record = selected;
+    record.queued_operator_direction = Some(args.direction);
+    record.status = "running".to_string();
+    record.stopped_at = None;
+    record.last_error = None;
+    write_run_record(&run_file, &record)?;
+    clear_needs_from_operator(&workspace)?;
+
+    record.pid = spawn_orchestrator_process(&workspace, &record.id)?;
+    write_run_record(&run_file, &record)?;
+
+    println!(
+        "Resumed Fritz run {} (pid {}) with operator direction.",
+        record.id, record.pid
+    );
+    println!(
+        "Log file: {}",
+        run_log_path(&workspace, &record.id).display()
+    );
+    Ok(())
+}
+
+fn spawn_orchestrator_process(workspace: &Path, run_id: &str) -> Result<u32> {
     let current_exe = env::current_exe().context("failed to resolve current executable")?;
     let mut command = Command::new(current_exe);
     command
         .arg("orchestrate")
         .arg("--run-id")
-        .arg(&run_id)
+        .arg(run_id)
         .arg("--workspace")
-        .arg(&workspace)
+        .arg(workspace)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .current_dir(&workspace);
+        .current_dir(workspace);
 
     #[cfg(unix)]
     {
@@ -392,14 +525,7 @@ fn cmd_run(args: RunArgs) -> Result<()> {
     let child = command
         .spawn()
         .context("failed to start background orchestrator")?;
-
-    record.pid = child.id();
-    record.status = "running".to_string();
-    write_run_record(&run_file, &record)?;
-
-    println!("Started Fritz run {} (pid {}).", run_id, record.pid);
-    println!("Log file: {}", run_log_path(&workspace, &run_id).display());
-    Ok(())
+    Ok(child.id())
 }
 
 fn cmd_list() -> Result<()> {
@@ -408,9 +534,15 @@ fn cmd_list() -> Result<()> {
 
     let runs = load_run_records(&workspace)?;
     let mut running = Vec::new();
+    let mut paused = Vec::new();
     for mut record in runs {
         if is_process_alive(record.pid) {
             running.push(record);
+            continue;
+        }
+
+        if record.status == "paused_waiting_operator" {
+            paused.push(record);
             continue;
         }
 
@@ -426,66 +558,46 @@ fn cmd_list() -> Result<()> {
 
     if running.is_empty() {
         println!("No running fritzes.");
-        return Ok(());
-    }
+    } else {
+        let headers = ["id", "pid", "role", "heartbeat", "started", "script"];
+        let rows: Vec<[String; 6]> = running
+            .into_iter()
+            .map(|run| {
+                [
+                    run.id,
+                    run.pid.to_string(),
+                    run.role,
+                    format!("{}s", run.heartbeat_seconds),
+                    run.started_at,
+                    run.julietscript_file.display().to_string(),
+                ]
+            })
+            .collect();
 
-    let headers = ["id", "pid", "role", "heartbeat", "started", "script"];
-    let rows: Vec<[String; 6]> = running
-        .into_iter()
-        .map(|run| {
-            [
-                run.id,
-                run.pid.to_string(),
-                run.role,
-                format!("{}s", run.heartbeat_seconds),
-                run.started_at,
-                run.julietscript_file.display().to_string(),
-            ]
-        })
-        .collect();
-
-    let mut widths = headers.map(str::len);
-    for row in &rows {
-        for (idx, value) in row.iter().enumerate() {
-            widths[idx] = widths[idx].max(value.chars().count());
+        let mut widths = headers.map(str::len);
+        for row in &rows {
+            for (idx, value) in row.iter().enumerate() {
+                widths[idx] = widths[idx].max(value.chars().count());
+            }
         }
-    }
 
-    let separator = format!(
-        "|{}|",
-        widths
-            .iter()
-            .map(|width| format!(" {} ", "-".repeat(*width)))
-            .collect::<Vec<_>>()
-            .join("|")
-    );
+        let separator = format!(
+            "|{}|",
+            widths
+                .iter()
+                .map(|width| format!(" {} ", "-".repeat(*width)))
+                .collect::<Vec<_>>()
+                .join("|")
+        );
 
-    println!(
-        "| {:<id_width$} | {:<pid_width$} | {:<role_width$} | {:<heartbeat_width$} | {:<started_width$} | {:<script_width$} |",
-        headers[0],
-        headers[1],
-        headers[2],
-        headers[3],
-        headers[4],
-        headers[5],
-        id_width = widths[0],
-        pid_width = widths[1],
-        role_width = widths[2],
-        heartbeat_width = widths[3],
-        started_width = widths[4],
-        script_width = widths[5],
-    );
-    println!("{separator}");
-
-    for row in rows {
         println!(
             "| {:<id_width$} | {:<pid_width$} | {:<role_width$} | {:<heartbeat_width$} | {:<started_width$} | {:<script_width$} |",
-            row[0],
-            row[1],
-            row[2],
-            row[3],
-            row[4],
-            row[5],
+            headers[0],
+            headers[1],
+            headers[2],
+            headers[3],
+            headers[4],
+            headers[5],
             id_width = widths[0],
             pid_width = widths[1],
             role_width = widths[2],
@@ -493,6 +605,39 @@ fn cmd_list() -> Result<()> {
             started_width = widths[4],
             script_width = widths[5],
         );
+        println!("{separator}");
+
+        for row in rows {
+            println!(
+                "| {:<id_width$} | {:<pid_width$} | {:<role_width$} | {:<heartbeat_width$} | {:<started_width$} | {:<script_width$} |",
+                row[0],
+                row[1],
+                row[2],
+                row[3],
+                row[4],
+                row[5],
+                id_width = widths[0],
+                pid_width = widths[1],
+                role_width = widths[2],
+                heartbeat_width = widths[3],
+                started_width = widths[4],
+                script_width = widths[5],
+            );
+        }
+    }
+
+    if !paused.is_empty() {
+        println!();
+        println!("Paused waiting for operator direction:");
+        for record in paused {
+            println!(
+                "- id={} role={} halted_at={} needs_file={}",
+                record.id,
+                record.role,
+                record.halted_at.unwrap_or_else(|| "unknown".to_string()),
+                needs_from_operator_path(&workspace).display()
+            );
+        }
     }
 
     Ok(())
@@ -508,7 +653,10 @@ fn cmd_kill(args: KillArgs) -> Result<()> {
     if !is_process_alive(record.pid) {
         record.status = "stopped".to_string();
         record.stopped_at = Some(now_rfc3339());
+        record.pending_operator_request = None;
+        record.queued_operator_direction = None;
         write_run_record(&run_file, &record)?;
+        clear_needs_if_no_paused_runs(&workspace)?;
         println!(
             "Fritz {} is not running (pid {}). Marked as stopped.",
             record.id, record.pid
@@ -527,7 +675,10 @@ fn cmd_kill(args: KillArgs) -> Result<()> {
 
     record.status = "stopped".to_string();
     record.stopped_at = Some(now_rfc3339());
+    record.pending_operator_request = None;
+    record.queued_operator_direction = None;
     write_run_record(&run_file, &record)?;
+    clear_needs_if_no_paused_runs(&workspace)?;
 
     println!("Stopped fritz {} (pid {}).", record.id, record.pid);
     Ok(())
@@ -568,17 +719,54 @@ fn cmd_orchestrate(args: OrchestrateArgs) -> Result<()> {
             )
         })?;
 
+        if let Some(direction) = record.queued_operator_direction.take() {
+            logger.log(format!(
+                "Applying queued operator direction before heartbeat: {}",
+                summarize_for_log(&direction, 220)
+            ))?;
+            let send_result = send_message_to_juliet(
+                &workspace,
+                &tools.juliet,
+                &record,
+                &direction,
+                &mut logger,
+            )?;
+            if let Some(resume_id) = send_result.resume_id {
+                record.juliet_resume_id = Some(resume_id);
+            }
+            record.pending_operator_request = None;
+            write_run_record(&run_file, &record)?;
+        }
+
         loop {
             record.last_heartbeat = Some(now_rfc3339());
             write_run_record(&run_file, &record)?;
 
-            if let Err(err) =
-                run_heartbeat_once(&workspace, &tools, &spec_text, &mut record, &mut logger)
-            {
-                let err_text = format!("Heartbeat failed: {err:#}");
-                logger.log(&err_text)?;
-                record.last_error = Some(err_text);
-                write_run_record(&run_file, &record)?;
+            match run_heartbeat_once(&workspace, &tools, &spec_text, &mut record, &mut logger) {
+                Ok(HeartbeatOutcome::Continue) => {}
+                Ok(HeartbeatOutcome::Halt { request, intent }) => {
+                    let halted_at = now_rfc3339();
+                    logger.log(format!(
+                        "Halting heartbeat loop from JulietScript decision. intent='{}'",
+                        intent
+                    ))?;
+                    let needs_text = format_needs_request(&record, &request, &halted_at);
+                    write_needs_from_operator(&workspace, &needs_text)?;
+
+                    record.status = "paused_waiting_operator".to_string();
+                    record.halted_at = Some(halted_at.clone());
+                    record.stopped_at = Some(halted_at);
+                    record.pending_operator_request = Some(request);
+                    record.queued_operator_direction = None;
+                    write_run_record(&run_file, &record)?;
+                    break;
+                }
+                Err(err) => {
+                    let err_text = format!("Heartbeat failed: {err:#}");
+                    logger.log(&err_text)?;
+                    record.last_error = Some(err_text);
+                    write_run_record(&run_file, &record)?;
+                }
             }
 
             if args.once {
@@ -598,8 +786,11 @@ fn cmd_orchestrate(args: OrchestrateArgs) -> Result<()> {
 
     match orchestration_result {
         Ok(()) => {
-            record.status = "stopped".to_string();
-            record.stopped_at = Some(now_rfc3339());
+            if record.status != "paused_waiting_operator" {
+                record.status = "stopped".to_string();
+                record.stopped_at = Some(now_rfc3339());
+                clear_needs_if_no_paused_runs(&workspace)?;
+            }
             write_run_record(&run_file, &record)?;
             logger.log("Orchestrator exiting cleanly.")?;
             Ok(())
@@ -611,6 +802,7 @@ fn cmd_orchestrate(args: OrchestrateArgs) -> Result<()> {
             record.last_error = Some(fatal);
             record.stopped_at = Some(now_rfc3339());
             let _ = write_run_record(&run_file, &record);
+            let _ = clear_needs_if_no_paused_runs(&workspace);
             Err(err)
         }
     }
@@ -622,7 +814,7 @@ fn run_heartbeat_once(
     spec_text: &str,
     record: &mut RunRecord,
     logger: &mut TimestampLogger,
-) -> Result<()> {
+) -> Result<HeartbeatOutcome> {
     logger.log("Heartbeat start.")?;
 
     let status_result = query_juliet_status(workspace, &tools.juliet, record, logger)?;
@@ -651,6 +843,7 @@ fn run_heartbeat_once(
         match codex_decision.action {
             DecisionAction::NoAction => "NO_ACTION",
             DecisionAction::Respond => "RESPOND",
+            DecisionAction::Halt => "HALT",
         }
     ))?;
 
@@ -660,6 +853,8 @@ fn run_heartbeat_once(
                 "No response sent to Juliet. Reason: {}",
                 codex_decision.message
             ))?;
+            logger.log("Heartbeat complete.")?;
+            Ok(HeartbeatOutcome::Continue)
         }
         DecisionAction::Respond => {
             let send_result = send_message_to_juliet(
@@ -679,11 +874,20 @@ fn run_heartbeat_once(
                 codex_decision.message.len(),
                 summarize_for_log(&send_result.text, 220)
             ))?;
+            logger.log("Heartbeat complete.")?;
+            Ok(HeartbeatOutcome::Continue)
+        }
+        DecisionAction::Halt => {
+            logger.log(format!(
+                "HALT requested by decision engine: {}",
+                codex_decision.message
+            ))?;
+            Ok(HeartbeatOutcome::Halt {
+                request: codex_decision.message,
+                intent: codex_decision.intent,
+            })
         }
     }
-
-    logger.log("Heartbeat complete.")?;
-    Ok(())
 }
 
 fn query_juliet_status(
@@ -707,8 +911,14 @@ fn query_juliet_status(
     exec_args.push("codex".to_string());
     exec_args.push(heartbeat_status_prompt());
 
-    let output =
-        run_juliet_exec_with_role_recovery(workspace, juliet, &record.role, &exec_args, logger)?;
+    let output = run_juliet_exec_with_role_recovery(
+        workspace,
+        juliet,
+        &record.role,
+        &exec_args,
+        &[exec_args.len() - 1],
+        logger,
+    )?;
     parse_juliet_exec_output(&output)
 }
 
@@ -734,8 +944,14 @@ fn send_message_to_juliet(
     exec_args.push("codex".to_string());
     exec_args.push(message.to_string());
 
-    let output =
-        run_juliet_exec_with_role_recovery(workspace, juliet, &record.role, &exec_args, logger)?;
+    let output = run_juliet_exec_with_role_recovery(
+        workspace,
+        juliet,
+        &record.role,
+        &exec_args,
+        &[exec_args.len() - 1],
+        logger,
+    )?;
     parse_juliet_exec_output(&output)
 }
 
@@ -744,9 +960,16 @@ fn run_juliet_exec_with_role_recovery(
     juliet: &ToolCommand,
     role: &str,
     exec_args: &[String],
+    redacted_arg_indexes: &[usize],
     logger: &mut TimestampLogger,
 ) -> Result<CommandResult> {
-    let output = run_and_log_command(workspace, juliet, exec_args, logger)?;
+    let output = run_and_log_command_with_redactions(
+        workspace,
+        juliet,
+        exec_args,
+        redacted_arg_indexes,
+        logger,
+    )?;
     if output.status_code == 0 {
         return Ok(output);
     }
@@ -771,7 +994,7 @@ fn run_juliet_exec_with_role_recovery(
         ))?,
     }
 
-    run_and_log_command(workspace, juliet, exec_args, logger)
+    run_and_log_command_with_redactions(workspace, juliet, exec_args, redacted_arg_indexes, logger)
 }
 
 fn ask_codex_for_decision(
@@ -796,7 +1019,13 @@ fn ask_codex_for_decision(
         prompt,
     ];
 
-    let output = run_and_log_command(workspace, &tools.codex, &args, logger)?;
+    let output = run_and_log_command_with_redactions(
+        workspace,
+        &tools.codex,
+        &args,
+        &[args.len() - 1],
+        logger,
+    )?;
     if output.status_code != 0 {
         bail!(
             "codex exec returned non-zero exit code {}",
@@ -837,6 +1066,8 @@ fn parse_codex_decision(text: &str) -> Result<CodexDecision> {
                 Some(DecisionAction::NoAction)
             } else if value.contains("RESPOND") {
                 Some(DecisionAction::Respond)
+            } else if value.contains("HALT") {
+                Some(DecisionAction::Halt)
             } else {
                 None
             };
@@ -864,6 +1095,8 @@ fn parse_codex_decision(text: &str) -> Result<CodexDecision> {
             let up = text.to_ascii_uppercase();
             if up.contains("NO_ACTION") {
                 DecisionAction::NoAction
+            } else if up.contains("HALT") {
+                DecisionAction::Halt
             } else {
                 DecisionAction::Respond
             }
@@ -883,6 +1116,9 @@ fn parse_codex_decision(text: &str) -> Result<CodexDecision> {
     if message.is_empty() {
         message = match inferred_action {
             DecisionAction::NoAction => "No action required this heartbeat.".to_string(),
+            DecisionAction::Halt => {
+                "Halting heartbeat and awaiting operator direction.".to_string()
+            }
             DecisionAction::Respond => text.trim().to_string(),
         };
     }
@@ -955,7 +1191,27 @@ fn run_and_log_command(
     args: &[String],
     logger: &mut TimestampLogger,
 ) -> Result<CommandResult> {
-    logger.log(format!("Running command: {}", tool.render_command(args)))?;
+    run_and_log_command_with_redactions(workspace, tool, args, &[], logger)
+}
+
+fn run_and_log_command_with_redactions(
+    workspace: &Path,
+    tool: &ToolCommand,
+    args: &[String],
+    redacted_arg_indexes: &[usize],
+    logger: &mut TimestampLogger,
+) -> Result<CommandResult> {
+    let mut logged_args: Vec<String> = args.to_vec();
+    for &idx in redacted_arg_indexes {
+        if let Some(arg) = logged_args.get_mut(idx) {
+            *arg = "<redacted>".to_string();
+        }
+    }
+
+    logger.log(format!(
+        "Running command: {}",
+        tool.render_command(&logged_args)
+    ))?;
     let result = tool.run_capture(workspace, args)?;
     logger.log(format!("Command exit code: {}", result.status_code))?;
 
@@ -1285,6 +1541,7 @@ fn build_codex_prompt(
 1) Compare Juliet's latest status/needs report against the JulietScript spec.\
 2) Decide whether Fritz should reply to Juliet on this heartbeat.\
 3) If replying, craft a plain-language message that explains intent and next action (not raw config dumping).\
+4) Use ACTION=HALT only when JulietScript indicates work should pause for operator direction. Do not HALT for incidental runtime issues.\
 \nJuliet role: {}\
 Latest Juliet status report:\
 \"\"\"\n{}\n\"\"\"\
@@ -1292,9 +1549,9 @@ Latest Juliet status report:\
 \"\"\"\n{}\n\"\"\"\
 \nReturn exactly:\
 INTENT: <one sentence>\
-ACTION: <NO_ACTION or RESPOND>\
+ACTION: <NO_ACTION or RESPOND or HALT>\
 MESSAGE:\
-<If RESPOND, the exact operator message Fritz should send to Juliet. If NO_ACTION, explain why no message is needed.>",
+<If RESPOND, the exact operator message Fritz should send to Juliet. If NO_ACTION, explain why no message is needed. If HALT, provide why execution is pausing and exactly what direction the operator must provide.>",
         tools.juliet.help_output,
         tools.juliet_exec_help,
         tools.linter_help,
@@ -1356,6 +1613,12 @@ fn ensure_fritz_layout(workspace: &Path) -> Result<()> {
     if !specs_gitkeep.exists() {
         fs::write(&specs_gitkeep, "")
             .with_context(|| format!("failed to write {}", specs_gitkeep.display()))?;
+    }
+
+    let needs_path = needs_from_operator_path(workspace);
+    if !needs_path.exists() {
+        fs::write(&needs_path, "")
+            .with_context(|| format!("failed to write {}", needs_path.display()))?;
     }
 
     Ok(())
@@ -1808,6 +2071,51 @@ fn codex_output_file_path(workspace: &Path, run_id: &str) -> PathBuf {
         .join(format!("codex-last-{}.txt", run_id))
 }
 
+fn needs_from_operator_path(workspace: &Path) -> PathBuf {
+    fritz_dir(workspace).join("needs_from_operator.md")
+}
+
+fn read_needs_from_operator(workspace: &Path) -> Result<String> {
+    let path = needs_from_operator_path(workspace);
+    if !path.exists() {
+        return Ok(String::new());
+    }
+    fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))
+}
+
+fn write_needs_from_operator(workspace: &Path, content: &str) -> Result<()> {
+    let path = needs_from_operator_path(workspace);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    fs::write(&path, content).with_context(|| format!("failed to write {}", path.display()))
+}
+
+fn clear_needs_from_operator(workspace: &Path) -> Result<()> {
+    write_needs_from_operator(workspace, "")
+}
+
+fn clear_needs_if_no_paused_runs(workspace: &Path) -> Result<()> {
+    let has_paused = load_run_records(workspace)?
+        .iter()
+        .any(|record| record.status == "paused_waiting_operator");
+    if !has_paused {
+        clear_needs_from_operator(workspace)?;
+    }
+    Ok(())
+}
+
+fn format_needs_request(record: &RunRecord, request: &str, halted_at: &str) -> String {
+    format!(
+        "# Pending Operator Direction\n\nrun_id: {}\nrole: {}\nhalted_at: {}\n\n{}\n",
+        record.id,
+        record.role,
+        halted_at,
+        request.trim()
+    )
+}
+
 fn load_run_records(workspace: &Path) -> Result<Vec<RunRecord>> {
     let runs_dir = fritz_dir(workspace).join("runs");
     let mut records = Vec::new();
@@ -1957,6 +2265,18 @@ mod tests {
         let decision = parse_codex_decision(text).expect("decision should parse");
         assert!(matches!(decision.action, DecisionAction::NoAction));
         assert_eq!(decision.message, "No response required.");
+    }
+
+    #[test]
+    fn parse_codex_decision_halt() {
+        let text = "INTENT: Await manual checkpoint\nACTION: HALT\nMESSAGE:\nPause here. Operator must provide next branch target and retry policy.";
+        let decision = parse_codex_decision(text).expect("decision should parse");
+        assert!(matches!(decision.action, DecisionAction::Halt));
+        assert!(
+            decision
+                .message
+                .contains("Operator must provide next branch target")
+        );
     }
 
     #[test]
